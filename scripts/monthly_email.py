@@ -27,6 +27,12 @@ from scripts import monday_email as _w
 REPO_ROOT = Path(__file__).resolve().parents[1]
 WINDOW_SEASON = REPO_ROOT / "data" / "window_season.json"
 
+# Offseason pause (Kent, 2026-12-01: "cancel these emails until Feb/March").
+# Scheduled sends before this date exit cleanly without emailing; the first
+# recap back goes out 2027-03-01 and covers February. Dry runs and --to test
+# sends still work.
+PAUSED_UNTIL = date(2027, 3, 1)
+
 
 def _prior_calendar_month(today: date) -> tuple[date, date, str]:
     """Return (first_of_prior, last_of_prior, label) — e.g. (May 1, May 31, "May 2026")."""
@@ -124,6 +130,11 @@ def build_payload(today: date | None = None) -> dict:
     }
 
 
+def is_paused(today: date, dry_run: bool = False, to_override: bool = False) -> bool:
+    """True when a scheduled send to the default list falls in the offseason pause."""
+    return not dry_run and not to_override and today < PAUSED_UNTIL
+
+
 def main(argv=None):
     p = argparse.ArgumentParser()
     p.add_argument("--dry-run", action="store_true")
@@ -134,6 +145,9 @@ def main(argv=None):
     args = p.parse_args(argv)
 
     today = date.fromisoformat(args.today) if args.today else date.today()
+    if is_paused(today, dry_run=args.dry_run, to_override=bool(args.to)):
+        sys.stderr.write(f"[monthly_email] paused until {PAUSED_UNTIL.isoformat()}; not sending\n")
+        return
     payload = build_payload(today)
     subject = _w.render_subject(payload) + (args.subject_suffix or "")
     html = _w.render_html(payload)
