@@ -1906,8 +1906,8 @@ def _read_yesterday_capture_state() -> dict:
     """Snapshot which yesterday-game client entries have real stats.
 
     Returns {dedup_key: bool_captured}. Used to diff before/after backfill so
-    we can post a Slack summary of which players were rescued from a previous
-    Cloudflare/StatBroadcast block.
+    we can tell which games were rescued from a previous Cloudflare/StatBroadcast
+    block (and tell #sv-automation when it was a lot of them).
     """
     state: dict = {}
     if not os.path.exists(YESTERDAY_PULSE_PATH):
@@ -1928,8 +1928,21 @@ def _read_yesterday_capture_state() -> dict:
     return state
 
 
+# A rescue is the backfill doing its job, so a few rescued games stay in the
+# log. This many in ONE overnight pass means the live runs missed a real chunk
+# of yesterday while the games were on, and that is worth a look. 5 is the
+# same line _summarize_run_health draws between "warning" and "critical" for
+# blocked clients during a live run.
+_BACKFILL_NOTE_MIN_RESCUED = 5
+
+
 def _slack_backfill_summary(pre: dict, post: dict) -> None:
-    """Slack a one-line summary of what the overnight backfill rescued."""
+    """Tell #sv-automation when the overnight backfill had a lot to rescue.
+
+    System news, not client game news, so it goes to #sv-automation and never
+    to #dugout-pulse (Tom, 2026-12-07). Silent when nothing was rescued and
+    when fewer than ``_BACKFILL_NOTE_MIN_RESCUED`` games were (logged only).
+    """
     rescued = []
     for key, post_entry in post.items():
         pre_entry = pre.get(key)
@@ -1942,19 +1955,40 @@ def _slack_backfill_summary(pre: dict, post: dict) -> None:
         logger.info("Overnight backfill: nothing new rescued")
         return
 
-    from src.alerts import send_slack_message
+    if len(rescued) < _BACKFILL_NOTE_MIN_RESCUED:
+        logger.info(
+            "Overnight backfill rescued %d client game(s), under the %d-game "
+            "bar for a #sv-automation note",
+            len(rescued), _BACKFILL_NOTE_MIN_RESCUED,
+        )
+        return
+
     sample = ", ".join(f"{n} ({t})" for n, t in rescued[:5])
-    extra = f" +{len(rescued) - 5}" if len(rescued) > 5 else ""
-    send_slack_message(
-        f"🌙 Overnight backfill rescued *{len(rescued)}* client game(s): {sample}{extra}"
+    extra = f" and {len(rescued) - 5} more" if len(rescued) > 5 else ""
+    text = (
+        f"*Live stats missed {len(rescued)} client games yesterday. The overnight "
+        "retry has filled them in.*\n"
+        "How we know: those games had no stats when the overnight run started, "
+        f"and it got them on the retry: {sample}{extra}.\n"
+        "What to do: 👤 nothing today, the numbers are on the dashboard now. "
+        "🛠️ If this shows up several nights in a row, live stats are being "
+        "blocked while games are on, and that needs a Claude Code look."
     )
+    try:
+        from scripts._automation_notify import post_automation
+        post_automation(text)
+    except Exception:
+        logger.exception("Backfill note failed (non-fatal)")
 
 
 _STUCK_CLIENT_DAYS = 3
 
 
 def _check_stuck_clients(stuck_days: int = _STUCK_CLIENT_DAYS) -> None:
-    """Slack-ping clients who've gone N days with no successful capture.
+    """Ping #sv-automation about clients who've gone N days with no capture.
+
+    Missing data is a system problem, not client game news, so this goes to
+    #sv-automation and never to #dugout-pulse (Tom, 2026-12-07).
 
     Reads ``player_health_history.json`` (which only contains players with
     a non-N/A game_status, so absence from a date already means "no game
@@ -1991,7 +2025,8 @@ def _check_stuck_clients(stuck_days: int = _STUCK_CLIENT_DAYS) -> None:
 
     today_et = datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%d")
 
-    from src.alerts import _already_sent, _mark_sent, save_sent_alerts, send_slack_message
+    from src.alerts import _already_sent, _mark_sent, save_sent_alerts
+    from scripts._automation_notify import post_automation
 
     sent_count = 0
     for name, entries in by_player.items():
@@ -2010,21 +2045,32 @@ def _check_stuck_clients(stuck_days: int = _STUCK_CLIENT_DAYS) -> None:
             continue
 
         # Walk older history (before the stuck window) to find last capture date.
-        last_seen = "—"
+        last_seen = ""
         for snap in history[:-stuck_days][::-1]:
             for p in snap.get("players", []):
                 if p.get("name") == name and p.get("captured"):
-                    last_seen = snap.get("date") or "—"
+                    last_seen = snap.get("date") or ""
                     break
-            if last_seen != "—":
+            if last_seen:
                 break
 
         team = latest.get("team", "?")
         sources_tried = latest.get("sources_tried") or []
-        sources_str = f" Tried: {', '.join(sources_tried)}." if sources_tried else ""
-        ok = send_slack_message(
-            f"🔁 *{name}* ({team}) — stuck {len(entries)}/{stuck_days} days with no capture. "
-            f"Last successful: {last_seen}.{sources_str}"
+        sources_str = f" Places we tried: {', '.join(sources_tried)}." if sources_tried else ""
+        last_seen_str = (
+            f"The last day we got his stats was {last_seen}."
+            if last_seen else
+            "We have no earlier day on file where we got his stats."
+        )
+        ok = post_automation(
+            f"*Live stats have come up empty for {name} ({team}) on his last "
+            f"{len(entries)} game days.*\n"
+            f"How we know: he had games on {len(entries)} of the last {stuck_days} days "
+            "we checked, and the live stats had nothing for him on any of them. "
+            f"{last_seen_str}{sources_str}\n"
+            "What to do: 👤 if you need his numbers today, pull them from his team's "
+            "site by hand. 🛠️ If he is still missing tomorrow, this needs a Claude "
+            "Code look at where his team's stats come from."
         )
         if ok:
             _mark_sent(today_et, name, "stuck")
@@ -2088,8 +2134,8 @@ def run_backfill():
     _slack_backfill_summary(pre_state, post_state)
 
     # After the night's rescue attempts, surface clients who've been stuck
-    # multiple days so they don't rot unseen. One ping per stuck player per
-    # ET day; auto-clears once they recover.
+    # multiple days so they don't rot unseen. One #sv-automation ping per
+    # stuck player per ET day; auto-clears once they recover.
     _check_stuck_clients()
 
 
